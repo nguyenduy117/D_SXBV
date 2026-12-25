@@ -159,6 +159,16 @@ namespace StructuralLayoutEngine
                     if (pl != null)
                     {
                         var (curName, curScale, curPrio) = GetXData(pl);
+                        if (pl.GetXDataForApplication("LAYOUT_TOOL_DATA") == null)
+                        {
+                            var parsed = UniversalViewReader.ReadViewsFromPolylines(ed, db, tr, new[] { entId }, LayoutConfig.Load()).FirstOrDefault();
+                            if (parsed != null)
+                            {
+                                curName = parsed.ViewName;
+                                curScale = parsed.SourceScale;
+                                curPrio = parsed.Priority;
+                            }
+                        }
                         double w = Math.Round(pl.GeometricExtents.MaxPoint.X - pl.GeometricExtents.MinPoint.X);
                         double h = Math.Round(pl.GeometricExtents.MaxPoint.Y - pl.GeometricExtents.MinPoint.Y);
 
@@ -237,24 +247,31 @@ namespace StructuralLayoutEngine
             {
                 EnsureLayer(db, tr, "Khungbao_NoPrint", 6, isPlottable: false);
                 EnsureRegApp(db, tr, "LAYOUT_TOOL_DATA");
+                LayoutConfig cfg = LayoutConfig.Load();
 
-                int count = 0;
+                var polyIds = new List<ObjectId>();
                 foreach (SelectedObject so in selRes.Value)
                 {
-                    if (so == null) continue;
-                    Polyline pl = tr.GetObject(so.ObjectId, OpenMode.ForWrite) as Polyline;
+                    if (so != null) polyIds.Add(so.ObjectId);
+                }
+
+                var parsedViews = UniversalViewReader.ReadViewsFromPolylines(ed, db, tr, polyIds, cfg);
+
+                int count = 0;
+                foreach (var v in parsedViews)
+                {
+                    Polyline pl = tr.GetObject(v.PolyId, OpenMode.ForWrite) as Polyline;
                     if (pl == null) continue;
 
                     pl.Layer = "Khungbao_NoPrint";
                     pl.ColorIndex = 6;
-
-                    var (vName, vScale, vPrio) = GetXData(pl);
-                    AttachXData(pl, vName, vScale, vPrio);
+                    AttachXData(pl, v.ViewName, v.SourceScale, v.Priority);
+                    ed.WriteMessage($"\n   + Khung [{v.ViewName}] | TL 1/{v.SourceScale} | Nhóm {v.Priority}");
                     count++;
                 }
 
                 tr.Commit();
-                ed.WriteMessage($"\n>> HOÀN TẤT: Đã chuyển đổi thành công {count} khung bao sang Layer 'Khungbao_NoPrint'!");
+                ed.WriteMessage($"\n>> HOÀN TẤT: Đã chuyển đổi và nhận diện thông minh {count} khung bao sang 'Khungbao_NoPrint'!");
             }
         }
 
@@ -317,6 +334,88 @@ namespace StructuralLayoutEngine
 
                 tr.Commit();
                 ed.WriteMessage($"\n>> HOÀN TẤT: Đã gán thông tin sao chép cho {count} khung bao!");
+            }
+        }
+
+        // ======================================================================
+        // 6. LỆNH AUTO_KB: QUÉT BẢN VẼ TRẦN -> TỰ GOM CỤM, ĐỌC TÊN & GHÉP MẶT CẮT
+        // ======================================================================
+        [CommandMethod("AUTO_KB")]
+        [CommandMethod("AUTOKB")]
+        public void RunAutoCreateAllBounds()
+        {
+            Document doc = Application.DocumentManager.MdiActiveDocument;
+            Editor ed = doc.Editor;
+            Database db = doc.Database;
+            LayoutConfig config = LayoutConfig.Load();
+
+            var pso = new PromptSelectionOptions
+            {
+                MessageForAdding = "\n>> Quét toàn bộ vùng chi tiết Dầm/Cột (chưa có khung bao) để tự động nhận diện hàng loạt: "
+            };
+            var selRes = ed.GetSelection(pso);
+            if (selRes.Status != PromptStatus.OK) return;
+
+            var optGap = new PromptDoubleOptions("\n>> Ngưỡng khoảng trắng tách cụm (mm theo bản vẽ Model) <250>: ")
+            {
+                DefaultValue = 250.0,
+                AllowNegative = false,
+                AllowZero = false
+            };
+            var resGap = ed.GetDouble(optGap);
+            if (resGap.Status != PromptStatus.OK) return;
+            double mergeGap = resGap.Value;
+
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                EnsureLayer(db, tr, "Khungbao_NoPrint", 6, isPlottable: false);
+                EnsureRegApp(db, tr, "LAYOUT_TOOL_DATA");
+
+                var entIds = new List<ObjectId>();
+                foreach (SelectedObject so in selRes.Value)
+                {
+                    if (so != null) entIds.Add(so.ObjectId);
+                }
+
+                List<Extents3d> clusters = UniversalViewReader.ClusterRawEntities(tr, entIds, mergeGap);
+                if (clusters.Count == 0)
+                {
+                    ed.WriteMessage("\n>> Không tìm thấy cụm chi tiết hợp lệ nào!");
+                    return;
+                }
+
+                BlockTableRecord ms = (BlockTableRecord)tr.GetObject(
+                    ((BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead))[BlockTableRecord.ModelSpace],
+                    OpenMode.ForWrite);
+
+                var createdPolyIds = new List<ObjectId>();
+                double offset = 40.0;
+                foreach (var ext in clusters)
+                {
+                    Polyline pl = new Polyline();
+                    pl.AddVertexAt(0, new Point2d(ext.MinPoint.X - offset, ext.MinPoint.Y - offset), 0, 0, 0);
+                    pl.AddVertexAt(1, new Point2d(ext.MaxPoint.X + offset, ext.MinPoint.Y - offset), 0, 0, 0);
+                    pl.AddVertexAt(2, new Point2d(ext.MaxPoint.X + offset, ext.MaxPoint.Y + offset), 0, 0, 0);
+                    pl.AddVertexAt(3, new Point2d(ext.MinPoint.X - offset, ext.MaxPoint.Y + offset), 0, 0, 0);
+                    pl.Closed = true;
+                    pl.Layer = "Khungbao_NoPrint";
+                    pl.ColorIndex = 6;
+
+                    ObjectId pid = ms.AppendEntity(pl);
+                    tr.AddNewlyCreatedDBObject(pl, true);
+                    createdPolyIds.Add(pid);
+                }
+
+                var analyzedViews = UniversalViewReader.ReadViewsFromPolylines(ed, db, tr, createdPolyIds, config);
+                foreach (var v in analyzedViews)
+                {
+                    Polyline pl = tr.GetObject(v.PolyId, OpenMode.ForWrite) as Polyline;
+                    AttachXData(pl, v.ViewName, v.SourceScale, v.Priority);
+                    ed.WriteMessage($"\n   + Tự nhận diện: [{v.ViewName}] | TL 1/{v.SourceScale} | Nhóm {v.Priority}");
+                }
+
+                tr.Commit();
+                ed.WriteMessage($"\n>> ĐẲNG CẤP: Đã tự động khoanh vùng và gắn XData chuẩn cho {analyzedViews.Count} khung chi tiết!");
             }
         }
 

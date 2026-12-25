@@ -295,12 +295,15 @@ namespace StructuralLayoutEngine
             }
             catch { }
 
+            var pso = new PromptSelectionOptions
+            {
+                MessageForAdding = "\n>> Quét chọn các Khung bao (Khungbao_NoPrint, khung tool khác hoặc khung Polyline kín): "
+            };
             TypedValue[] filterList = new TypedValue[]
             {
-                new TypedValue((int)DxfCode.Start, "LWPOLYLINE"),
-                new TypedValue((int)DxfCode.LayerName, "Khungbao_NoPrint")
+                new TypedValue((int)DxfCode.Start, "LWPOLYLINE")
             };
-            var selRes = ed.GetSelection(new SelectionFilter(filterList));
+            var selRes = ed.GetSelection(pso, new SelectionFilter(filterList));
             if (selRes.Status != PromptStatus.OK)
             {
                 try { Application.SetSystemVariable("OSMODE", oldOsm); } catch { }
@@ -319,14 +322,39 @@ namespace StructuralLayoutEngine
             {
                 EnsureLayer(db, tr, "SXBV_PhanCach", 8, "HIDDEN", LineWeight.LineWeight018);
 
-                List<ViewBoundInfo> rawViews = new List<ViewBoundInfo>();
+                var allPolys = new List<Polyline>();
                 foreach (SelectedObject selObj in selRes.Value)
                 {
                     if (selObj == null) continue;
                     Polyline pl = tr.GetObject(selObj.ObjectId, OpenMode.ForRead) as Polyline;
-                    if (pl == null) continue;
-                    rawViews.Add(ExtractViewInfo(pl));
+                    if (pl != null) allPolys.Add(pl);
                 }
+
+                // Ưu tiên 1: Nếu vùng chọn có Khungbao_NoPrint hoặc XData chuẩn -> Lấy nhóm này
+                var targetPolyIds = allPolys
+                    .Where(p => p.Layer.Equals("Khungbao_NoPrint", StringComparison.OrdinalIgnoreCase)
+                             || p.GetXDataForApplication("LAYOUT_TOOL_DATA") != null)
+                    .Select(p => p.ObjectId)
+                    .ToList();
+
+                // Ưu tiên 2: Nếu là bản vẽ của tool khác -> Tự bắt khung XData lạ hoặc khung chữ nhật bao ngoài
+                if (targetPolyIds.Count == 0)
+                {
+                    var candidateBoxes = allPolys
+                        .Where(p => p.XData != null || (p.Closed && p.NumberOfVertices >= 4 && IsValidOuterFrameCandidate(p)))
+                        .ToList();
+
+                    // Loại trừ các Polyline nhỏ nằm lọt bên trong khung khác (ví dụ cốt đai chữ nhật)
+                    targetPolyIds = candidateBoxes
+                        .Where(p => !candidateBoxes.Any(other => other.ObjectId != p.ObjectId && IsStrictlyInside(p.GeometricExtents, other.GeometricExtents)))
+                        .Select(p => p.ObjectId)
+                        .ToList();
+                }
+
+                _activeBoundIds.Clear();
+                foreach (var id in targetPolyIds) _activeBoundIds.Add(id);
+
+                List<ViewBoundInfo> rawViews = UniversalViewReader.ReadViewsFromPolylines(ed, db, tr, targetPolyIds, config);
 
                 if (rawViews.Count == 0)
                 {
@@ -353,8 +381,7 @@ namespace StructuralLayoutEngine
                 Point3d curRecTop = new Point3d(ptPlace.X + (curFrameIdx * frameStepX), ptPlace.Y, 0);
                 double curX = curRecTop.X + config.Dx;
                 double curY = curRecTop.Y - config.Dy;
-                double rowTopY = curY;
-                double maxRowH = 0.0;
+                double rowTopY = curY;                
                 bool isFirstInFrame = true;
 
                 BlockTable bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
@@ -996,7 +1023,7 @@ namespace StructuralLayoutEngine
 
             foreach (SelectedObject sObj in pSel.Value)
             {
-                if (sObj.ObjectId == view.PolyId) continue;
+                if (sObj.ObjectId == view.PolyId || _activeBoundIds.Contains(sObj.ObjectId)) continue;
                 Entity ent = tr.GetObject(sObj.ObjectId, OpenMode.ForRead) as Entity;
                 if (ent == null || ent.Layer.Equals("Khungbao_NoPrint", StringComparison.OrdinalIgnoreCase)) continue;
 
@@ -1007,11 +1034,37 @@ namespace StructuralLayoutEngine
             }
 
             Entity boundClone = (Entity)(tr.GetObject(view.PolyId, OpenMode.ForRead)).Clone();
+            boundClone.Layer = "Khungbao_NoPrint";
+            boundClone.Visible = false;
             boundClone.TransformBy(shiftToOrigin);
             btr.AppendEntity(boundClone);
             tr.AddNewlyCreatedDBObject(boundClone, true);
 
             return true;
+        }
+
+        private static readonly HashSet<ObjectId> _activeBoundIds = new HashSet<ObjectId>();
+
+        private static bool IsValidOuterFrameCandidate(Polyline p)
+        {
+            try
+            {
+                Extents3d ext = p.GeometricExtents;
+                double w = ext.MaxPoint.X - ext.MinPoint.X;
+                double h = ext.MaxPoint.Y - ext.MinPoint.Y;
+                return (w >= 450.0 && h >= 450.0);
+            }
+            catch { return false; }
+        }
+
+        private static bool IsStrictlyInside(Extents3d inner, Extents3d outer)
+        {
+            return inner.MinPoint.X >= outer.MinPoint.X - 1.0 &&
+                   inner.MaxPoint.X <= outer.MaxPoint.X + 1.0 &&
+                   inner.MinPoint.Y >= outer.MinPoint.Y - 1.0 &&
+                   inner.MaxPoint.Y <= outer.MaxPoint.Y + 1.0 &&
+                   ((outer.MaxPoint.X - outer.MinPoint.X) > (inner.MaxPoint.X - inner.MinPoint.X) + 5.0 ||
+                    (outer.MaxPoint.Y - outer.MinPoint.Y) > (inner.MaxPoint.Y - inner.MinPoint.Y) + 5.0);
         }
 
         private static void DrawZigzag(BlockTableRecord btr, double x, double yTop, double yBot, double scaleFactor)
