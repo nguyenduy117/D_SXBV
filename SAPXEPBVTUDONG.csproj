@@ -58,6 +58,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="BoundTool.cs" />
+    <Compile Include="DntProgressWindow.cs" />
     <Compile Include="EncodingConverter.cs" />
     <Compile Include="KBDialogWindow.xaml.cs">
       <DependentUpon>KBDialogWindow.xaml</DependentUpon>

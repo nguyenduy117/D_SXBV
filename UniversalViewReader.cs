@@ -378,9 +378,24 @@ namespace StructuralLayoutEngine
                 });
             }
 
-            // Dùng ngưỡng gộp chặt (ngang <= 180mm, đứng <= 140mm) để 2 mặt cắt đứng cạnh nhau không bao giờ dính chùm
-            double safeGapX = Math.Min(mergeGap, 180.0);
-            double safeGapY = Math.Min(mergeGap, 140.0);
+            // Tự động tính ngưỡng tách cụm theo tỷ lệ thực của bản vẽ (dựa vào Dimscale hoặc chiều cao chữ tiêu đề)
+            double detectedUnitScale = 50.0;
+            var sampleDims = rawItems.Where(x => x.Ent is Dimension).Select(x => ((Dimension)x.Ent).Dimscale).Where(s => s > 0.5).ToList();
+            if (sampleDims.Count > 0)
+            {
+                detectedUnitScale = sampleDims.GroupBy(s => Math.Round(s)).OrderByDescending(g => g.Count()).First().Key;
+            }
+            else
+            {
+                var titleHeights = standaloneLabels.Select(x => x.Height).Where(h => h > 1.0).ToList();
+                if (titleHeights.Count > 0) detectedUnitScale = Math.Max(10.0, titleHeights.Average() / 3.5);
+            }
+
+            // Quy đổi chuẩn: ở TL 1/50 -> gapX = 180mm (3.6mm giấy), gapY = 140mm (2.8mm giấy)
+            double autoGapX = detectedUnitScale * 3.6;
+            double autoGapY = detectedUnitScale * 2.8;
+            double safeGapX = (mergeGap > 1.0) ? Math.Min(mergeGap, autoGapX * 1.2) : autoGapX;
+            double safeGapY = (mergeGap > 1.0) ? Math.Min(mergeGap, autoGapY * 1.2) : autoGapY;
 
             bool merged = true;
             while (merged)
@@ -475,8 +490,50 @@ namespace StructuralLayoutEngine
                 if (bestTarget != null)
                 {
                     Extents3d expanded = bestTarget.Box;
-                    expanded.AddExtents(lbl.Box);
+                    // Mở rộng thêm 35% chiều cao chữ xuống đáy để ôm trọn nét gạch chân %%u của tên dầm & chữ 1-1, 2-2
+                    double padY = Math.Max(25.0, lbl.Height * 0.35);
+                    Extents3d paddedLblBox = new Extents3d(
+                        new Point3d(lbl.Box.MinPoint.X - 15.0, lbl.Box.MinPoint.Y - padY, 0),
+                        new Point3d(lbl.Box.MaxPoint.X + 15.0, lbl.Box.MaxPoint.Y + 10.0, 0));
+                    expanded.AddExtents(paddedLblBox);
                     bestTarget.Box = expanded;
+                }
+            }
+
+            // BƯỚC 5 (VÉT SẠCH TEXT PHỤ): Hút nốt các dòng Text nhỏ còn sót (như "TL: 1/50", ghi chú cốt đai/bê tông nằm sát rìa cụm)
+            double orphanTextReach = detectedUnitScale * 12.0; // Tương đương 600mm ở TL 1/50
+            foreach (var txtItem in rawItems.Where(x => x.IsTextOrLabel && !consumedIds.Contains(x.Id)))
+            {
+                // Kiểm tra xem Text này đã nằm lọt trong cụm nào chưa
+                if (finalClusters.Any(c => IsPointOrBoxInside(txtItem.Box, c.Box, 5.0))) continue;
+
+                double tx = (txtItem.Box.MinPoint.X + txtItem.Box.MaxPoint.X) * 0.5;
+                double ty = (txtItem.Box.MinPoint.Y + txtItem.Box.MaxPoint.Y) * 0.5;
+
+                ClusterGroup nearestGrp = null;
+                double minDist = double.MaxValue;
+
+                foreach (var grp in finalClusters)
+                {
+                    double dx = Math.Max(0, Math.Max(grp.Box.MinPoint.X - tx, tx - grp.Box.MaxPoint.X));
+                    double dy = Math.Max(0, Math.Max(grp.Box.MinPoint.Y - ty, ty - grp.Box.MaxPoint.Y));
+                    double d = Math.Sqrt(dx * dx + dy * dy);
+
+                    if (d <= orphanTextReach && d < minDist)
+                    {
+                        minDist = d;
+                        nearestGrp = grp;
+                    }
+                }
+
+                if (nearestGrp != null)
+                {
+                    Extents3d exp = nearestGrp.Box;
+                    double padY = Math.Max(20.0, txtItem.Height * 0.35);
+                    exp.AddExtents(new Extents3d(
+                        new Point3d(txtItem.Box.MinPoint.X - 10.0, txtItem.Box.MinPoint.Y - padY, 0),
+                        new Point3d(txtItem.Box.MaxPoint.X + 10.0, txtItem.Box.MaxPoint.Y + 10.0, 0)));
+                    nearestGrp.Box = exp;
                 }
             }
 
@@ -556,7 +613,7 @@ namespace StructuralLayoutEngine
                                || (!string.IsNullOrEmpty(prefColLayer) && mTxt.Layer.Equals(prefColLayer, StringComparison.OrdinalIgnoreCase));
                     extractedTexts.Add((uni, mTxt.TextHeight, item.Center, isPref));
                 }
-                else if (ent is BlockReference blk && blk.AttributeCollection.Count > 0)
+                else if (ent is BlockReference blk)
                 {
                     string effName = blk.IsDynamicBlock
                         ? ((BlockTableRecord)tr.GetObject(blk.DynamicBlockTableRecord, OpenMode.ForRead)).Name
@@ -565,9 +622,12 @@ namespace StructuralLayoutEngine
                     bool matchBlkCfg = (!string.IsNullOrEmpty(config.BeamBlockName) && config.BeamBlockName != "*" && effName.Equals(config.BeamBlockName, StringComparison.OrdinalIgnoreCase))
                                     || (!string.IsNullOrEmpty(config.ColumnBlockName) && config.ColumnBlockName != "*" && effName.Equals(config.ColumnBlockName, StringComparison.OrdinalIgnoreCase));
 
+                    // A. Quét các Attribute ĐANG HIỂN THỊ
                     foreach (ObjectId attId in blk.AttributeCollection)
                     {
                         if (!(tr.GetObject(attId, OpenMode.ForRead) is AttributeReference att)) continue;
+                        if (!att.Visible || att.Invisible || !IsLayerVisible(tr, blk.Database, att.Layer)) continue;
+
                         var ts = tr.GetObject(att.TextStyleId, OpenMode.ForRead) as TextStyleTableRecord;
                         string uni = CleanControlCodes(EncodingConverter.ToUnicode(att.TextString, ts));
 
@@ -576,6 +636,35 @@ namespace StructuralLayoutEngine
                             config.ColumnTagName == "*" || att.Tag.Equals(config.ColumnTagName, StringComparison.OrdinalIgnoreCase));
 
                         extractedTexts.Add((uni, att.Height, att.Position, matchTag || matchBlkCfg));
+                    }
+
+                    // B. Quét cả Text/MText con bên trong trạng thái hiển thị hiện hành (*U...) của Dynamic Block / Static Block
+                    if (tr.GetObject(blk.BlockTableRecord, OpenMode.ForRead) is BlockTableRecord btr)
+                    {
+                        Matrix3d blkMat = blk.BlockTransform;
+                        double scaleApprox = Math.Abs(blk.ScaleFactors.Y) > 0.001 ? Math.Abs(blk.ScaleFactors.Y) : 1.0;
+
+                        foreach (ObjectId subId in btr)
+                        {
+                            if (!(tr.GetObject(subId, OpenMode.ForRead) is Entity subEnt)) continue;
+                            if (!subEnt.Visible || subEnt is AttributeDefinition || !IsLayerVisible(tr, blk.Database, subEnt.Layer))
+                                continue;
+
+                            if (subEnt is DBText subDt)
+                            {
+                                var ts = tr.GetObject(subDt.TextStyleId, OpenMode.ForRead) as TextStyleTableRecord;
+                                string uni = CleanControlCodes(EncodingConverter.ToUnicode(subDt.TextString, ts));
+                                Point3d wPos = subDt.Position.TransformBy(blkMat);
+                                extractedTexts.Add((uni, subDt.Height * scaleApprox, wPos, matchBlkCfg));
+                            }
+                            else if (subEnt is MText subMt)
+                            {
+                                var ts = tr.GetObject(subMt.TextStyleId, OpenMode.ForRead) as TextStyleTableRecord;
+                                string uni = CleanControlCodes(EncodingConverter.ToUnicode(subMt.Contents, ts));
+                                Point3d wPos = subMt.Location.TransformBy(blkMat);
+                                extractedTexts.Add((uni, subMt.TextHeight * scaleApprox, wPos, matchBlkCfg));
+                            }
+                        }
                     }
                 }
 
@@ -781,8 +870,20 @@ namespace StructuralLayoutEngine
             return true;
         }
 
+        private static bool IsLayerVisible(Transaction tr, Database db, string layerName)
+        {
+            if (string.IsNullOrEmpty(layerName)) return true;
+            LayerTable lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+            if (!lt.Has(layerName)) return true;
+            LayerTableRecord ltr = (LayerTableRecord)tr.GetObject(lt[layerName], OpenMode.ForRead);
+            return !ltr.IsOff && !ltr.IsFrozen;
+        }
+
         private static string ExtractSingleEntityText(Transaction tr, Entity ent)
         {
+            if (ent == null || !ent.Visible || !IsLayerVisible(tr, ent.Database, ent.Layer))
+                return null;
+
             if (ent is DBText dt)
             {
                 var ts = tr.GetObject(dt.TextStyleId, OpenMode.ForRead) as TextStyleTableRecord;
@@ -793,18 +894,53 @@ namespace StructuralLayoutEngine
                 var ts = tr.GetObject(mt.TextStyleId, OpenMode.ForRead) as TextStyleTableRecord;
                 return CleanControlCodes(EncodingConverter.ToUnicode(mt.Contents, ts));
             }
-            if (ent is BlockReference blk && blk.AttributeCollection.Count > 0)
+            if (ent is BlockReference blk)
             {
                 var parts = new List<string>();
-                foreach (ObjectId attId in blk.AttributeCollection)
+
+                // 1. Đọc các Attribute ĐANG HIỂN THỊ (bỏ qua các Attribute bị ẩn bởi Visibility State hoặc cờ Invisible)
+                if (blk.AttributeCollection.Count > 0)
                 {
-                    if (tr.GetObject(attId, OpenMode.ForRead) is AttributeReference att)
+                    foreach (ObjectId attId in blk.AttributeCollection)
                     {
-                        var ts = tr.GetObject(att.TextStyleId, OpenMode.ForRead) as TextStyleTableRecord;
-                        parts.Add(CleanControlCodes(EncodingConverter.ToUnicode(att.TextString, ts)));
+                        if (tr.GetObject(attId, OpenMode.ForRead) is AttributeReference att)
+                        {
+                            if (!att.Visible || att.Invisible || !IsLayerVisible(tr, blk.Database, att.Layer))
+                                continue;
+
+                            var ts = tr.GetObject(att.TextStyleId, OpenMode.ForRead) as TextStyleTableRecord;
+                            string s = CleanControlCodes(EncodingConverter.ToUnicode(att.TextString, ts));
+                            if (!string.IsNullOrWhiteSpace(s)) parts.Add(s);
+                        }
                     }
                 }
-                return string.Join(" ", parts).Trim();
+
+                // 2. Đọc cả các Text/MText tĩnh bên trong Block (dùng blk.BlockTableRecord tức khối *U... hiện hành của Dynamic Block để lọc đúng trạng thái đang bật!)
+                if (tr.GetObject(blk.BlockTableRecord, OpenMode.ForRead) is BlockTableRecord btr)
+                {
+                    foreach (ObjectId subId in btr)
+                    {
+                        if (!(tr.GetObject(subId, OpenMode.ForRead) is Entity subEnt)) continue;
+                        // Trong khối *U của Dynamic Block, đối tượng thuộc trạng thái ẩn sẽ có subEnt.Visible == false
+                        if (!subEnt.Visible || !IsLayerVisible(tr, blk.Database, subEnt.Layer)) continue;
+                        if (subEnt is AttributeDefinition) continue; // Bỏ qua ATTDEF gốc
+
+                        if (subEnt is DBText subDt)
+                        {
+                            var ts = tr.GetObject(subDt.TextStyleId, OpenMode.ForRead) as TextStyleTableRecord;
+                            string s = CleanControlCodes(EncodingConverter.ToUnicode(subDt.TextString, ts));
+                            if (!string.IsNullOrWhiteSpace(s)) parts.Add(s);
+                        }
+                        else if (subEnt is MText subMt)
+                        {
+                            var ts = tr.GetObject(subMt.TextStyleId, OpenMode.ForRead) as TextStyleTableRecord;
+                            string s = CleanControlCodes(EncodingConverter.ToUnicode(subMt.Contents, ts));
+                            if (!string.IsNullOrWhiteSpace(s)) parts.Add(s);
+                        }
+                    }
+                }
+
+                return parts.Count > 0 ? string.Join("\n", parts).Trim() : null;
             }
             return null;
         }
@@ -935,8 +1071,22 @@ namespace StructuralLayoutEngine
 
         private static bool IsRebarOrElevationNote(string text)
         {
-            if (Regex.IsMatch(text, @"^[+-]?\d+[.,]\d{2,3}$")) return true;
-            if (Regex.IsMatch(text, @"(?i)^\d*\s*[ØøΦdD]\s*\d{1,2}\s*([aA@/]\s*\d+)?")) return true;
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            string t = text.Trim();
+
+            // Nếu chuỗi có dấu hiệu tiêu đề cấu kiện (SL=, L=, DẦM, CỘT, VÁCH) -> Chắc chắn 100% KHÔNG PHẢI ghi chú cốt thép!
+            if (Regex.IsMatch(t, @"(?i)(SL\s*=|L\s*=|DẦM|DAM|CỘT|COT|VÁCH|VACH)")) return false;
+
+            // Cao độ: +3.750, -0.050, ±0.000
+            if (Regex.IsMatch(t, @"^[+-±]?\d+[.,]\d{2,3}$")) return true;
+
+            // Cốt thép sử dụng ký hiệu phi rõ ràng (Ø, ø, Φ): ví dụ 2Ø16, Ø8a100, Ø8a100(200)
+            if (Regex.IsMatch(t, @"^\d*\s*[ØøΦ]\s*\d{1,2}\b")) return true;
+
+            // Cốt thép viết bằng chữ thường d/D: BẮT BUỘC phải có số lượng đứng trước (2d16, 4D20) HOẶC bước đai phía sau (d8a150, D10@200)
+            // và kết thúc chuỗi rõ ràng -> Không bao giờ bắt nhầm tên dầm D1, D2, D1X-2, D1X-4!
+            if (Regex.IsMatch(t, @"^(?:\d+\s*[dD]\s*\d{1,2}|[dD]\s*\d{1,2}\s*[aA@/]\s*\d+)(?:\s*\(\d+\))?$")) return true;
+
             return false;
         }
 

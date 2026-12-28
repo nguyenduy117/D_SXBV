@@ -389,8 +389,10 @@ namespace StructuralLayoutEngine
             }
             Point3d ptPlace = ptRes.Value;
 
+            using (DntProgressWindow prog = DntProgressWindow.ShowOverlay("⚡ ĐANG PHÂN TÍCH & SẮP XẾP BẢN VẼ"))
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
+                prog.Report(2.5, "Đang quét & lọc danh sách khung bao đối tượng...");
                 EnsureLayer(db, tr, "SXBV_PhanCach", 8, "HIDDEN", LineWeight.LineWeight018);
 
                 var allPolys = new List<Polyline>();
@@ -421,6 +423,7 @@ namespace StructuralLayoutEngine
                 _activeBoundIds.Clear();
                 foreach (var id in targetPolyIds) _activeBoundIds.Add(id);
 
+                prog.Report(12.0, $"Đang nhận diện thông minh {targetPolyIds.Count} khung chi tiết...");
                 List<ViewBoundInfo> rawViews = UniversalViewReader.ReadViewsFromPolylines(ed, db, tr, targetPolyIds, config);
                 if (rawViews.Count == 0)
                 {
@@ -428,10 +431,11 @@ namespace StructuralLayoutEngine
                     return;
                 }
 
-                // Tải danh sách đối tượng nguồn trong vùng quét 1 lần từ Database để tạo Block siêu sạch, không sợ lỗi Zoom màn hình
+                prog.Report(22.0, $"Đang nạp dữ liệu hình học cho {rawViews.Count} khung chi tiết...");
                 Extents3d sourceRegion = rawViews[0].OriginalExtents;
                 for (int i = 1; i < rawViews.Count; i++) sourceRegion.AddExtents(rawViews[i].OriginalExtents);
                 List<Entity> dbSourceEntities = CollectSourceEntitiesInRegion(db, tr, sourceRegion);
+                prog.Report(25.0, "Hoàn tất phân tích cấu trúc! Bắt đầu dàn trang...");
 
                 var colPrefixes = config.ColumnPrefixes.Split(new[] { ',', ' ' }, StringSplitOptions.RemoveEmptyEntries);
                 var beamPrefixes = config.BeamPrefixes.Split(new[] { ',', ' ' }, StringSplitOptions.RemoveEmptyEntries);
@@ -482,8 +486,13 @@ namespace StructuralLayoutEngine
                         .OrderBy(c => NaturalSortKey(c.Name))
                         .ToList();
 
+                    int colDone = 0;
+                    int colTotal = Math.Max(1, colClusters.Count);
                     foreach (var cluster in colClusters)
                     {
+                        colDone++;
+                        double pctCol = 25.0 + (71.0 * colDone / colTotal);
+                        prog.Report(pctCol, $"Đang sắp xếp cụm cột {cluster.Name} ({colDone}/{colTotal})...");
                         double colScale = config.TargetScale / cluster.Main.SourceScale;
                         double mainColW = cluster.Main.Width * colScale;
                         double mainColH = cluster.Main.Height * colScale;
@@ -652,23 +661,46 @@ namespace StructuralLayoutEngine
                     var singleSections = allClusters.Where(c => c.IsSingleSection).ToList();
 
                     Point3d originRecTop = new Point3d(ptPlace.X + (curFrameIdx * frameStepX), ptPlace.Y, 0.0);
-                    double frameLeftX = originRecTop.X + config.Dx;
-                    double frameRightX = originRecTop.X + scaledRecW - config.Dx;
-                    double frameBottomY = originRecTop.Y - scaledRecH + config.Dy;
+                    double recExactLeftX = originRecTop.X;
+                    double recExactRightX = originRecTop.X + scaledRecW;
+                    double recExactTopY = originRecTop.Y;
+                    double recExactBotY = originRecTop.Y - scaledRecH;
 
-                    double rowTopY_Local = originRecTop.Y - config.Dy;
+                    double frameLeftX = recExactLeftX + config.Dx;
+                    double frameRightX = recExactRightX - config.Dx;
+                    // Biên kiểm tra đáy đàn hồi nhẹ (0.35 * Dy) để không đẩy oan tầng cuối sang tờ thứ 7 dư thừa!
+                    double frameBottomY = recExactBotY + (config.Dy * 0.35);
+
+                    double rowTopY_Local = recExactTopY - config.Dy;
+                    double currentRowCeilingY = recExactTopY; // Biên đỉnh thực tế của tầng hiện tại (Tầng 1 chạm thẳng mép trên Khung Rec!)
                     double rowMaxHeight = 0.0;
                     double currentX = frameLeftX;
                     bool isFirstInFrame = true;
                     double sheetUsedMaxX = frameLeftX;
                     double sheetUsedMinY = rowTopY_Local;
 
-                    // Khoảng cách giữa 2 tầng dầm bám sát đúng thông số Dy người dùng nhập trên Form!
-                    double rowSeparatorGap = Math.Max(config.Dy * 1.5, 300.0);
+                    // Danh sách các toạ độ X cần kẻ vách ngăn đứng suốt chiều cao tầng hiện tại (chờ chốt biên đáy tầng để nối khít 100%)
+                    var pendingRowVertXs = new List<double>();
 
-                    // Hàm chuyển sang tờ khung tên A1/A3 mới
+                    // Khoảng cách phân tầng gọn gàng theo đúng Dy người dùng thiết lập
+                    double rowSeparatorGap = Math.Max(config.Dy * 1.15, 220.0);
+
+                    // Hàm chốt toàn bộ vách ngăn đứng của tầng hiện tại nối thẳng từ Biên đỉnh tầng xuống Biên đáy tầng (yFloorBound)
+                    Action<double> flushPendingRowVerticals = (double yFloorBound) =>
+                    {
+                        foreach (double vx in pendingRowVertXs)
+                        {
+                            currentSheetPlacedIds.Add(DrawVerticalSeparatorLine(modelSpace, vx, currentRowCeilingY, yFloorBound, config.TargetScale));
+                        }
+                        pendingRowVertXs.Clear();
+                    };
+
+                    // Hàm chuyển sang tờ khung tên mới (tự động kéo toàn bộ vách ngăn đứng tầng cuối chạm thẳng đáy Khung Rec!)
                     Action advanceToNewFrame = () =>
                     {
+                        // Kéo toàn bộ vách ngăn đứng của tầng dưới cùng chạm khít mép dưới Khung Rec!
+                        flushPendingRowVerticals(recExactBotY);
+
                         ApplySheetCentering(tr, currentSheetPlacedIds, originRecTop, scaledRecW, scaledRecH, config, sheetUsedMaxX, sheetUsedMinY);
                         currentSheetPlacedIds.Clear();
 
@@ -679,11 +711,17 @@ namespace StructuralLayoutEngine
                         currentFrameBlkId = SpawnFrameNative(ed, curFrameIdx, ptPlace, frameStepX, frameScaleFactor);
 
                         originRecTop = new Point3d(ptPlace.X + (curFrameIdx * frameStepX), ptPlace.Y, 0.0);
-                        frameLeftX = originRecTop.X + config.Dx;
-                        frameRightX = originRecTop.X + scaledRecW - config.Dx;
-                        frameBottomY = originRecTop.Y - scaledRecH + config.Dy;
+                        recExactLeftX = originRecTop.X;
+                        recExactRightX = originRecTop.X + scaledRecW;
+                        recExactTopY = originRecTop.Y;
+                        recExactBotY = originRecTop.Y - scaledRecH;
 
-                        rowTopY_Local = originRecTop.Y - config.Dy;
+                        frameLeftX = recExactLeftX + config.Dx;
+                        frameRightX = recExactRightX - config.Dx;
+                        frameBottomY = recExactBotY + (config.Dy * 0.35);
+
+                        rowTopY_Local = recExactTopY - config.Dy;
+                        currentRowCeilingY = recExactTopY;
                         currentX = frameLeftX;
                         rowMaxHeight = 0.0;
                         sheetUsedMaxX = frameLeftX;
@@ -691,11 +729,11 @@ namespace StructuralLayoutEngine
                         isFirstInFrame = true;
                     };
 
-                    // Tìm phương án xếp mặt cắt bên phải thân dầm (1 hàng ngang HOẶC gập ma trận 2 hàng bên phải nếu vừa!)
+                    // Đánh giá bố cục cụm dầm (xếp mặt cắt bên phải 1 hàng / ma trận 2D hoặc xếp dưới bụng dầm)
                     void EvaluateBeamLayout(BeamClusterItem cl, double availRowWidth,
                         out int sideSubCols, out double reqW, out double estTotalH)
                     {
-                        sideSubCols = 0; // 0 = đặt mặt cắt dưới bụng dầm; >0 = đặt ma trận mặt cắt bên phải thân dầm với số cột = sideSubCols
+                        sideSubCols = 0;
                         double mScale = config.TargetScale / cl.Main.SourceScale;
                         double mW = cl.Main.Width * mScale;
                         double mH = cl.Main.Height * mScale;
@@ -711,19 +749,14 @@ namespace StructuralLayoutEngine
                         double maxSubW = cl.Subs.Count > 0 ? cl.Subs.Max(s => s.Width * (config.TargetScale / s.SourceScale)) : 0.0;
                         double maxSubH = cl.Subs.Count > 0 ? cl.Subs.Max(s => s.Height * (config.TargetScale / s.SourceScale)) : 0.0;
 
-                        // Thử đặt các mặt cắt con vào khoảng trống bên phải thân dầm (từ 1 hàng ngang đến ma trận nhiều hàng)
                         if (mW <= availW + 1.0 && cl.Subs.Count > 0)
                         {
                             double remainRight = availRowWidth - mW - config.Dx;
                             if (remainRight >= maxSubW)
                             {
-                                // Số cột mặt cắt tối đa nhét vừa vào bên phải thân dầm
-                                int maxPossibleCols = 0;
-                                double testW = 0;
                                 var sortedWidths = cl.Subs.Select(s => s.Width * (config.TargetScale / s.SourceScale)).ToList();
                                 for (int c = cl.Subs.Count; c >= 1; c--)
                                 {
-                                    // Tính bề rộng thực khi chia làm c cột
                                     int rowsNeeded = (int)Math.Ceiling((double)cl.Subs.Count / c);
                                     double matW = 0;
                                     for (int r = 0; r < rowsNeeded; r++)
@@ -739,13 +772,10 @@ namespace StructuralLayoutEngine
                                     }
 
                                     double matH = rowsNeeded * maxSubH + (rowsNeeded - 1) * config.Dy;
-                                    // Chấp nhận xếp ma trận bên phải nếu vừa bề ngang VÀ chiều cao cụm mặt cắt không vượt quá 1.35 lần thân dầm (tiết kiệm chiều cao hơn hẳn so với rải dưới bụng!)
                                     if (matW <= remainRight + 1.0 && (rowsNeeded == 1 || (config.IsOptimized && matH <= mH * 1.35)))
                                     {
-                                        maxPossibleCols = c;
-                                        testW = matW;
-                                        sideSubCols = maxPossibleCols;
-                                        reqW = mW + config.Dx + testW;
+                                        sideSubCols = c;
+                                        reqW = mW + config.Dx + matW;
                                         estTotalH = Math.Max(mH, matH);
                                         return;
                                     }
@@ -753,7 +783,6 @@ namespace StructuralLayoutEngine
                             }
                         }
 
-                        // Phương án chuẩn: Mặt cắt nằm dưới bụng thân dầm
                         double subRow1W = cl.Subs.Sum(s => s.Width * (config.TargetScale / s.SourceScale) + config.Dx) - (cl.Subs.Count > 0 ? config.Dx : 0);
                         reqW = Math.Min(availW, Math.Max(mW, subRow1W));
 
@@ -782,7 +811,7 @@ namespace StructuralLayoutEngine
                     }
 
                     // -------------------------------------------------------------
-                    // PHẦN A: DÀN TRANG DẦM CHÍNH + TỰ RÚT MẶT CẮT ĐƠN LẤP GÓC CHẾT BÊN PHẢI
+                    // PHẦN A: DÀN TRANG DẦM CHÍNH + TỰ RÚT MẶT CẮT ĐƠN LẤP GÓC CHẾT KHÉP KÍN NÉT ĐỨT
                     // -------------------------------------------------------------
                     int idxMain = 0;
                     while (idxMain < standardBeams.Count)
@@ -799,9 +828,9 @@ namespace StructuralLayoutEngine
                         if (!isFirstInFrame && (currentX + reqW > frameRightX + 1.0 || sideCols == 0))
                         {
                             BeamClusterItem gapFiller = null;
-                            if (config.IsOptimized && remainRowW >= 1500.0 && rowMaxHeight > 0)
+                            if (config.IsOptimized && remainRowW >= 1400.0 && rowMaxHeight > 0)
                             {
-                                int lookLimit = Math.Min(standardBeams.Count, idxMain + 8);
+                                int lookLimit = Math.Min(standardBeams.Count, idxMain + 10);
                                 for (int k = idxMain + 1; k < lookLimit; k++)
                                 {
                                     if (standardBeams[k].Placed) continue;
@@ -823,9 +852,8 @@ namespace StructuralLayoutEngine
 
                         if (needNewRow)
                         {
-                            // TRƯỚC KHI BỎ PHÍ KHOẢNG TRỐNG CUỐI HÀNG NGANG HIỆN TẠI:
-                            // Nếu bật IsOptimized và còn các dầm mặt cắt đơn (như D2X-03, D2X-04), tự rút lên lấp đầy góc trống bên phải hàng này!
-                            if (config.IsOptimized && remainRowW >= 1400.0 && rowMaxHeight >= 1000.0)
+                            // Trước khi xuống tầng mới: thử rút Mặt cắt đơn lấp đầy phần trống bên phải tầng hiện tại
+                            if (config.IsOptimized && remainRowW >= 1300.0 && rowMaxHeight >= 900.0)
                             {
                                 var pendingSingles = singleSections.Where(s => !s.Placed).ToList();
                                 foreach (var sg in pendingSingles)
@@ -834,9 +862,10 @@ namespace StructuralLayoutEngine
                                     double sgW = sg.Main.Width * sgScale;
                                     double sgH = sg.Main.Height * sgScale;
 
-                                    if (currentX + sgW <= frameRightX + 1.0 && sgH <= rowMaxHeight + 150.0)
+                                    if (currentX + sgW <= frameRightX + 1.0 && sgH <= rowMaxHeight + 200.0)
                                     {
-                                        currentSheetPlacedIds.Add(DrawVerticalSeparatorLine(modelSpace, currentX - (config.Dx * 0.5), rowTopY_Local, rowTopY_Local - rowMaxHeight, config.TargetScale));
+                                        // Ghi nhận toạ độ X vách ngăn đứng để lát nữa chốt chạm khít từ trần tầng xuống sàn tầng!
+                                        pendingRowVertXs.Add(currentX - (config.Dx * 0.5));
 
                                         sg.Placed = true;
                                         currentFrameItems.Add(sg.Name);
@@ -853,6 +882,7 @@ namespace StructuralLayoutEngine
                                         currentSheetPlacedIds.Add(sgRef.ObjectId);
 
                                         sheetUsedMaxX = Math.Max(sheetUsedMaxX, currentX + sgW);
+                                        if (sgH > rowMaxHeight) rowMaxHeight = sgH;
                                         currentX += sgW + config.Dx;
                                     }
                                 }
@@ -870,24 +900,33 @@ namespace StructuralLayoutEngine
                             }
                             else
                             {
+                                // Kẻ đường nét đứt ngang chạm thẳng 2 biên Trái - Phải của Khung Rec
                                 double sepY = rowTopY_Local - rowMaxHeight - (rowSeparatorGap * 0.5);
-                                ObjectId sepId = DrawSeparatorLine(modelSpace, originRecTop.X, originRecTop.X + scaledRecW, sepY, config.TargetScale);
+                                ObjectId sepId = DrawSeparatorLine(modelSpace, recExactLeftX, recExactRightX, sepY, config.TargetScale);
                                 if (!config.CenterX) currentSheetPlacedIds.Add(sepId);
 
+                                // Chốt toàn bộ các vách ngăn đứng của tầng trên nối khít từ trần tầng xuống chạm đúng sepY!
+                                flushPendingRowVerticals(sepY);
+
+                                // Tầng mới sẽ lấy chính sepY làm trần (vách đứng tầng dưới sẽ bắt đầu đúng từ sepY!)
+                                currentRowCeilingY = sepY;
                                 rowTopY_Local = nextRowY;
                                 currentX = frameLeftX;
                                 rowMaxHeight = 0.0;
                             }
                         }
 
+                        // Ghi nhận vách ngăn đứng giữa 2 cụm dầm đặt cạnh nhau trên cùng 1 tầng (như D2X-04 | D2Y-04 ở Ảnh 4)
                         if (!isFirstInFrame && !needNewRow)
                         {
-                            double vH = Math.Max(rowMaxHeight, estH);
-                            currentSheetPlacedIds.Add(DrawVerticalSeparatorLine(modelSpace, currentX - (config.Dx * 0.5), rowTopY_Local, rowTopY_Local - vH, config.TargetScale));
+                            pendingRowVertXs.Add(currentX - (config.Dx * 0.5));
                         }
 
                         chosen.Placed = true;
                         currentFrameItems.Add(chosen.Name);
+                        int placedSoFar = allClusters.Count(c => c.Placed);
+                        double pctBeam = 25.0 + (71.0 * placedSoFar / Math.Max(1, allClusters.Count));
+                        prog.Report(pctBeam, $"Đang dàn trang dầm {chosen.Name} ({placedSoFar}/{allClusters.Count}) - Tờ {curFrameIdx + 1}...");
 
                         // 1. VẼ THÂN DẦM CHÍNH
                         double mainScale = config.TargetScale / chosen.Main.SourceScale;
@@ -951,17 +990,20 @@ namespace StructuralLayoutEngine
                             segIdx++;
                         }
 
-                        // NẾU MẶT CẮT NẰM DƯỚI BỤNG DẦM MÀ BÊN PHẢI THÂN DẦM (như D2X-01) CÒN TRỐNG RỘNG:
-                        // Tự rút các dầm mặt cắt đơn (D2X-03, D2X-04...) lấp ngay vào góc chết bên phải thân dầm dọc!
-                        if (config.IsOptimized && sideCols == 0 && mainW < availW - 1600.0)
+                        // Ô POCKET GÓC PHẢI THÂN DẦM (NHƯ D2X-03 TRONG ẢNH 3):
+                        // Vẽ bằng Polyline góc chữ L liền khối: đỉnh chạm thẳng currentRowCeilingY (mép trên Khung Rec), đuôi phải chạm thẳng recExactRightX (mép phải Khung Rec)!
+                        if (config.IsOptimized && sideCols == 0 && mainW < availW - 1500.0)
                         {
-                            double pocketStartX = currentX + placedBeamW + config.Dx * 1.5;
+                            double pocketSepX = currentX + placedBeamW + config.Dx * 0.75;
+                            double pocketStartX = pocketSepX + config.Dx * 0.75;
                             double pocketAvailW = frameRightX - pocketStartX;
-                            if (pocketAvailW >= 1400.0)
+
+                            if (pocketAvailW >= 1300.0)
                             {
                                 var pocketCandidates = singleSections.Where(s => !s.Placed).ToList();
                                 double pCurX = pocketStartX;
-                                bool placedAnyInPocket = false;
+                                var placedPocketItems = new List<(double LeftSepX, double BotY)>();
+                                double pocketMaxH = mainH;
 
                                 foreach (var sg in pocketCandidates)
                                 {
@@ -969,13 +1011,11 @@ namespace StructuralLayoutEngine
                                     double sgW = sg.Main.Width * sgScale;
                                     double sgH = sg.Main.Height * sgScale;
 
-                                    if (pCurX + sgW <= frameRightX + 1.0 && sgH <= mainH + 200.0)
+                                    if (pCurX + sgW <= frameRightX + 1.0 && sgH <= mainH + 220.0)
                                     {
-                                        double sepX = placedAnyInPocket ? (pCurX - config.Dx * 0.5) : (pocketStartX - config.Dx * 0.75);
-                                        currentSheetPlacedIds.Add(DrawVerticalSeparatorLine(modelSpace, sepX, beamTopY, beamTopY - mainH, config.TargetScale));
+                                        double thisSepX = (placedPocketItems.Count == 0) ? pocketSepX : (pCurX - config.Dx * 0.5);
 
                                         sg.Placed = true;
-                                        placedAnyInPocket = true;
                                         currentFrameItems.Add(sg.Name);
 
                                         _sxbvUid++;
@@ -983,22 +1023,31 @@ namespace StructuralLayoutEngine
                                         Point3d sgTopLeft = new Point3d(sg.Main.OriginalExtents.MinPoint.X, sg.Main.OriginalExtents.MaxPoint.Y, 0.0);
                                         ObjectId sgDef = CreateBlockFromDatabase(db, tr, sgBlk, sgTopLeft, sg.Main, dbSourceEntities);
 
-                                        double insY = beamTopY - (mainH - sgH) * 0.5;
+                                        double insY = beamTopY - Math.Max(0, (mainH - sgH) * 0.5);
                                         BlockReference sgRef = new BlockReference(new Point3d(pCurX, insY, 0.0), sgDef) { ScaleFactors = new Scale3d(sgScale) };
                                         modelSpace.AppendEntity(sgRef);
                                         tr.AddNewlyCreatedDBObject(sgRef, true);
                                         currentSheetPlacedIds.Add(sgRef.ObjectId);
+
+                                        if (sgH > pocketMaxH) pocketMaxH = sgH;
+                                        placedPocketItems.Add((thisSepX, insY - sgH));
 
                                         sheetUsedMaxX = Math.Max(sheetUsedMaxX, pCurX + sgW);
                                         pCurX += sgW + config.Dx;
                                     }
                                 }
 
-                                if (placedAnyInPocket)
+                                if (placedPocketItems.Count > 0)
                                 {
-                                    // Kẻ đường nét đứt ngang dưới chân vùng Pocket để tách biệt rạch ròi với hàng mặt cắt 1-1..6-6 của dầm chính ở dưới
-                                    double pocketBotY = beamTopY - mainH - (config.Dy * 0.5);
-                                    currentSheetPlacedIds.Add(DrawSeparatorLine(modelSpace, pocketStartX - config.Dx * 0.75, originRecTop.X + scaledRecW, pocketBotY, config.TargetScale));
+                                    double pocketBotY = beamTopY - pocketMaxH - (config.Dy * 0.5);
+                                    // 1. Vẽ khung chữ L liền khối chạm thẳng đỉnh Khung Rec (currentRowCeilingY) và mép phải Khung Rec (recExactRightX)!
+                                    currentSheetPlacedIds.Add(DrawPocketLBoundary(modelSpace, pocketSepX, currentRowCeilingY, pocketBotY, recExactRightX, config.TargetScale));
+
+                                    // 2. Nếu trong Pocket nhét được từ 2 mặt cắt đơn trở lên, kẻ vách ngăn giữa chúng nối khít từ currentRowCeilingY xuống pocketBotY
+                                    for (int pIdx = 1; pIdx < placedPocketItems.Count; pIdx++)
+                                    {
+                                        currentSheetPlacedIds.Add(DrawVerticalSeparatorLine(modelSpace, placedPocketItems[pIdx].LeftSepX, currentRowCeilingY, pocketBotY, config.TargetScale));
+                                    }
                                 }
                             }
                         }
@@ -1099,7 +1148,7 @@ namespace StructuralLayoutEngine
                     }
 
                     // -------------------------------------------------------------
-                    // PHẦN B: BỐ TRÍ CÁC DẦM MẶT CẮT ĐƠN CÒN LẠI (CHƯA ĐƯỢC RÚT LÊN LẤP GÓC CHẾT)
+                    // PHẦN B: BỐ TRÍ CÁC DẦM MẶT CẮT ĐƠN CÒN LẠI (KHÉP KÍN LƯỚI Ô CHẠM KHUNG REC)
                     // -------------------------------------------------------------
                     var remainingSingles = singleSections.Where(s => !s.Placed).ToList();
                     if (remainingSingles.Count > 0)
@@ -1110,29 +1159,33 @@ namespace StructuralLayoutEngine
                         int gridCols = Math.Max(3, Math.Min(10, (int)Math.Floor(availW / (maxSecW + config.Dx))));
                         if (availW < 22000 && gridCols > 5) gridCols = 5;
 
-                        double cellW = availW / gridCols;
-                        double cellH = maxSecH + Math.Max(200.0, config.Dy);
+                        // Chia lưới dựa trên toàn bộ bề rộng Khung Rec (recExactLeftX -> recExactRightX) để các ô khít sát viền Rec!
+                        double cellW = scaledRecW / gridCols;
+                        double cellH = maxSecH + Math.Max(180.0, config.Dy);
 
-                        double currentCellTopY;
+                        double currentCellTopBoundY;
                         if (!isFirstInFrame)
                         {
-                            currentCellTopY = rowTopY_Local - rowMaxHeight - (rowSeparatorGap * 0.5);
-                            if (currentCellTopY - cellH < frameBottomY)
+                            double sepY = rowTopY_Local - rowMaxHeight - (rowSeparatorGap * 0.5);
+                            if (sepY - cellH < recExactBotY)
                             {
                                 advanceToNewFrame();
-                                currentCellTopY = rowTopY_Local;
+                                currentCellTopBoundY = recExactTopY;
                             }
                             else
                             {
-                                DrawSeparatorLine(modelSpace, originRecTop.X, originRecTop.X + scaledRecW, currentCellTopY, config.TargetScale);
+                                DrawSeparatorLine(modelSpace, recExactLeftX, recExactRightX, sepY, config.TargetScale);
+                                // Chốt toàn bộ vách ngăn đứng của tầng dầm ngay phía trên chạm khít xuống sepY!
+                                flushPendingRowVerticals(sepY);
+                                currentCellTopBoundY = sepY;
                             }
                         }
                         else
                         {
-                            currentCellTopY = rowTopY_Local;
+                            currentCellTopBoundY = recExactTopY;
                         }
 
-                        double currentCellBottomY = currentCellTopY - cellH;
+                        double currentCellBottomY = currentCellTopBoundY - cellH;
                         int currentSlot = 0;
 
                         for (int idx = 0; idx < remainingSingles.Count; idx++)
@@ -1144,40 +1197,50 @@ namespace StructuralLayoutEngine
 
                             if (currentSlot >= gridCols)
                             {
-                                DrawSeparatorLine(modelSpace, originRecTop.X, originRecTop.X + scaledRecW, currentCellBottomY, config.TargetScale);
+                                DrawSeparatorLine(modelSpace, recExactLeftX, recExactRightX, currentCellBottomY, config.TargetScale);
 
-                                double nextCellTopY = currentCellBottomY - rowSeparatorGap;
+                                double nextCellTopY = currentCellBottomY; // Nối liền lưới ô tầng dưới ngay tại đường kẻ ngang này (không tạo khe hở kép!)
                                 double nextCellBottomY = nextCellTopY - cellH;
 
-                                if (nextCellBottomY < frameBottomY)
+                                if (nextCellBottomY < recExactBotY)
                                 {
                                     advanceToNewFrame();
-                                    currentCellTopY = originRecTop.Y - config.Dy;
-                                    currentCellBottomY = currentCellTopY - cellH;
+                                    currentCellTopBoundY = recExactTopY;
+                                    currentCellBottomY = currentCellTopBoundY - cellH;
                                 }
                                 else
                                 {
-                                    DrawSeparatorLine(modelSpace, originRecTop.X, originRecTop.X + scaledRecW, nextCellTopY, config.TargetScale);
-                                    currentCellTopY = nextCellTopY;
-                                    currentCellBottomY = currentCellTopY - cellH;
+                                    currentCellTopBoundY = nextCellTopY;
+                                    currentCellBottomY = currentCellTopBoundY - cellH;
                                 }
                                 currentSlot = 0;
                             }
 
                             cluster.Placed = true;
                             currentFrameItems.Add(cluster.Name);
+                            int placedSingleSoFar = allClusters.Count(c => c.Placed);
+                            double pctSec = 25.0 + (71.0 * placedSingleSoFar / Math.Max(1, allClusters.Count));
+                            prog.Report(pctSec, $"Đang đóng lưới mặt cắt {cluster.Name} ({placedSingleSoFar}/{allClusters.Count}) - Tờ {curFrameIdx + 1}...");
 
-                            double cellLeftX = frameLeftX + (currentSlot * cellW);
+                            // Nếu là hàng ô cuối cùng và chạm gần đáy Khung Rec -> Kéo giãn đáy ô chạm thẳng mép dưới Khung Rec (recExactBotY) luôn cho đẹp!
+                            bool isLastRowOnSheet = (currentCellBottomY - cellH < recExactBotY) || (idx + (gridCols - currentSlot) >= remainingSingles.Count);
+                            double effectiveBottomBoundY = (isLastRowOnSheet && (currentCellBottomY - recExactBotY) < cellH * 0.45)
+                                ? recExactBotY
+                                : currentCellBottomY;
+                            double effectiveCellH = currentCellTopBoundY - effectiveBottomBoundY;
+
+                            double cellLeftX = recExactLeftX + (currentSlot * cellW);
                             double cellRightX = cellLeftX + cellW;
                             double cellCenterX = cellLeftX + (cellW * 0.5);
-                            double cellCenterY = currentCellTopY - (cellH * 0.5);
+                            double cellCenterY = currentCellTopBoundY - (effectiveCellH * 0.5);
 
                             double insertX = cellCenterX - (secW * 0.5);
                             double insertY = cellCenterY + (secH * 0.5);
 
+                            // Vách ngăn đứng bên trái ô nối thẳng từ đường ngang trên (currentCellTopBoundY) xuống đường ngang dưới (effectiveBottomBoundY)
                             if (currentSlot > 0)
                             {
-                                currentSheetPlacedIds.Add(DrawVerticalSeparatorLine(modelSpace, cellLeftX, currentCellTopY, currentCellBottomY, config.TargetScale));
+                                currentSheetPlacedIds.Add(DrawVerticalSeparatorLine(modelSpace, cellLeftX, currentCellTopBoundY, effectiveBottomBoundY, config.TargetScale));
                             }
 
                             _sxbvUid++;
@@ -1192,27 +1255,36 @@ namespace StructuralLayoutEngine
                             currentSheetPlacedIds.Add(blkRef.ObjectId);
 
                             sheetUsedMaxX = Math.Max(sheetUsedMaxX, cellRightX);
-                            sheetUsedMinY = Math.Min(sheetUsedMinY, currentCellBottomY);
+                            sheetUsedMinY = Math.Min(sheetUsedMinY, effectiveBottomBoundY);
 
                             if (idx == remainingSingles.Count - 1)
                             {
                                 if (currentSlot < gridCols - 1)
-                                    currentSheetPlacedIds.Add(DrawVerticalSeparatorLine(modelSpace, cellRightX, currentCellTopY, currentCellBottomY, config.TargetScale));
+                                    currentSheetPlacedIds.Add(DrawVerticalSeparatorLine(modelSpace, cellRightX, currentCellTopBoundY, effectiveBottomBoundY, config.TargetScale));
 
-                                DrawSeparatorLine(modelSpace, originRecTop.X, originRecTop.X + scaledRecW, currentCellBottomY, config.TargetScale);
+                                // Chỉ kẻ đường ngang chốt đáy nếu đáy ô chưa trùng với cạnh dưới Khung Rec
+                                if (Math.Abs(effectiveBottomBoundY - recExactBotY) > 5.0)
+                                    DrawSeparatorLine(modelSpace, recExactLeftX, recExactRightX, effectiveBottomBoundY, config.TargetScale);
                             }
 
                             currentSlot++;
                             isFirstInFrame = false;
                         }
                     }
+                    else
+                    {
+                        // Nếu tờ cuối không có lưới mặt cắt đơn ở đáy -> Kéo toàn bộ vách ngăn đứng của tầng dầm cuối chạm thẳng xuống cạnh dưới Khung Rec!
+                        flushPendingRowVerticals(recExactBotY);
+                    }
 
                     ApplySheetCentering(tr, currentSheetPlacedIds, originRecTop, scaledRecW, scaledRecH, config, sheetUsedMaxX, sheetUsedMinY);
                 }
 
+                prog.Report(98.5, "Đang điền khung tên & hoàn thiện bản vẽ...");
                 FinalizeTitleBlock(tr, currentFrameBlkId, currentFrameItems, curFrameIdx, config);
 
                 tr.Commit();
+                prog.Complete($"Hoàn tất sắp xếp {rawViews.Count} chi tiết vào {curFrameIdx + 1} khung bản vẽ!");
                 try { Application.SetSystemVariable("OSMODE", oldOsm); } catch { }
                 ed.WriteMessage($"\n>> HOÀN TẤT: Đã sắp xếp tối ưu vào {curFrameIdx + 1} khung bản vẽ ({_frameInfo})!");
             }
@@ -1665,6 +1737,29 @@ namespace StructuralLayoutEngine
             };
             ObjectId id = btr.AppendEntity(line);
             btr.Database.TransactionManager.TopTransaction.AddNewlyCreatedDBObject(line, true);
+            return id;
+        }
+
+        /// <summary>
+        /// Vẽ đường biên góc chữ L khép kín cho ô Pocket góc phải:
+        /// Đỉnh chạm biên trên Khung Rec (hoặc nét ngang tầng trên), góc dưới nối khít, đuôi phải chạm sát mép phải Khung Rec!
+        /// </summary>
+        private static ObjectId DrawPocketLBoundary(BlockTableRecord btr, double xLeft, double yTopBound, double yCornerBot, double xRecRightBound, double targetScale)
+        {
+            Database db = btr.Database;
+            double currentLts = db.Ltscale > 0 ? db.Ltscale : 1.0;
+            double calculatedScale = (targetScale * 15.0) / currentLts;
+
+            Polyline pl = new Polyline();
+            pl.AddVertexAt(0, new Point2d(xLeft, yTopBound), 0, 0, 0);
+            pl.AddVertexAt(1, new Point2d(xLeft, yCornerBot), 0, 0, 0);
+            pl.AddVertexAt(2, new Point2d(xRecRightBound, yCornerBot), 0, 0, 0);
+            pl.Layer = "SXBV_PhanCach";
+            pl.Linetype = "HIDDEN";
+            pl.LinetypeScale = calculatedScale;
+
+            ObjectId id = btr.AppendEntity(pl);
+            btr.Database.TransactionManager.TopTransaction.AddNewlyCreatedDBObject(pl, true);
             return id;
         }
 
